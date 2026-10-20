@@ -21,9 +21,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import json
 import logging
 
 import config
+from modules.circuit_breaker import CircuitBreaker
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
@@ -173,7 +175,8 @@ def buscar_fila_espirometria(
     fecha_objetivo: date,
 ) -> tuple:
     """
-    Busca en #table tbody la fila cuya primera celda coincida con fecha_objetivo.
+    Busca en #tab-espirometria #table tbody la fila cuya primera celda
+    coincida con fecha_objetivo.
 
     Args:
         fecha_objetivo: fecha a buscar (formato DD/MM/AAAA en la tabla).
@@ -186,6 +189,10 @@ def buscar_fila_espirometria(
         La tabla es un DataTable de jQuery con paginación. Si la fecha no está
         en la primera página, avanza a las siguientes páginas hasta encontrarla
         o hasta que no haya más páginas.
+
+        El id "table" se repite en varias pestañas del perfil del paciente
+        (HTML inválido pero real en Sunu) — por eso todos los selectores acá
+        se anclan a #tab-espirometria para no leer la tabla de otra pestaña.
     """
     fecha_str = fecha_objetivo.strftime("%d/%m/%Y")
     logger.debug("Buscando fila con fecha %s…", fecha_str)
@@ -193,35 +200,35 @@ def buscar_fila_espirometria(
     try:
         wait.until(
             EC.presence_of_element_located(
-                (By.CSS_SELECTOR, "#table tbody")
+                (By.CSS_SELECTOR, "#tab-espirometria #table tbody")
             )
         )
     except TimeoutException:
         logger.warning("No se encontró la tabla de espirometrías")
         return None, None
 
-    # La tabla se llena por AJAX tras abrir la pestaña: justo después del clic las
-    # filas existen pero sus celdas están vacías (o no visibles, .text == ""),
-    # lo que daba falsos FECHA_NO_ENCONTRADA. Esperar a ver alguna fecha o a que
-    # DataTables confirme que no hay registros.
+    # La tabla se llena por AJAX tras abrir la pestaña: justo después del clic
+    # las filas existen pero sus celdas están vacías (.text == ""), lo que daba
+    # falsos FECHA_NO_ENCONTRADA (2026-10-01 y 2026-10-19). Esperar a ver alguna
+    # fecha, o el aviso visible de "sin registros", antes de buscar.
     patron_fecha = re.compile(r"\d{2}/\d{2}/\d{4}")
 
     def _tabla_cargada(d) -> bool:
-        for fila in d.find_elements(By.CSS_SELECTOR, "#table tbody tr"):
+        for fila in d.find_elements(By.CSS_SELECTOR, "#tab-espirometria #table tbody tr"):
             celdas = fila.find_elements(By.TAG_NAME, "td")
             if celdas and patron_fecha.fullmatch(celdas[0].text.strip()):
                 return True
-        # #table puede repetirse en pestañas ocultas: solo cuenta el aviso visible
         return any(
             e.is_displayed()
-            for e in d.find_elements(By.CSS_SELECTOR, "#table tbody td.dataTables_empty")
+            for e in d.find_elements(
+                By.CSS_SELECTOR, "#tab-espirometria #table tbody td.dataTables_empty"
+            )
         )
 
     try:
         WebDriverWait(driver, 10).until(_tabla_cargada)
     except TimeoutException:
         logger.warning("La tabla de espirometrías no mostró registros tras 10s")
-        _diagnostic(driver, "tabla_espirometria_vacia")
 
     max_paginas = 20
     for _ in range(max_paginas):
@@ -238,7 +245,7 @@ def buscar_fila_espirometria(
 
 def _buscar_en_pagina_actual(driver: WebDriver, fecha_str: str) -> tuple:
     """Busca la fecha_str en la página actual de la tabla DataTable."""
-    filas = driver.find_elements(By.CSS_SELECTOR, "#table tbody tr")
+    filas = driver.find_elements(By.CSS_SELECTOR, "#tab-espirometria #table tbody tr")
     for fila in filas:
         try:
             celdas = fila.find_elements(By.TAG_NAME, "td")
@@ -265,7 +272,7 @@ def _ir_siguiente_pagina(driver: WebDriver, wait: WebDriverWait) -> bool:
     try:
         next_btn = driver.find_element(
             By.CSS_SELECTOR,
-            "#table_paginate .paginate_button.next:not(.disabled)"
+            "#tab-espirometria #table_paginate .paginate_button.next:not(.disabled)"
         )
         if next_btn.is_enabled():
             driver.execute_script("arguments[0].click();", next_btn)
@@ -327,7 +334,9 @@ def subir_pdf_adjunto(
     Returns:
         "ok" si se subió correctamente,
         "ya_cargado" si el PDF ya estaba cargado previamente,
-        None en caso de error.
+        "modal_no_abrio" si el modal/input de subida nunca apareció,
+        "boton_adjuntos_no_encontrado" / "boton_cargar_no_encontrado" /
+        "pdf_no_existe" / "sin_confirmacion" para los demás casos de error.
     """
     # Buscar el botón de adjuntos (ya debería estar visible)
     try:
@@ -338,7 +347,7 @@ def subir_pdf_adjunto(
         logger.debug("Modal de adjuntos abierto")
     except NoSuchElementException:
         logger.warning("Botón de adjuntos no encontrado")
-        return None
+        return "boton_adjuntos_no_encontrado"
 
     # Esperar que el modal se abra y el input file esté presente
     try:
@@ -355,13 +364,13 @@ def subir_pdf_adjunto(
         logger.warning("Modal no se abrió o input file no encontrado")
         _diagnostic(driver, "modal_no_abrio")
         _cerrar_modal_si_abierto(driver)
-        return None
+        return "modal_no_abrio"
 
     # Adjuntar el PDF (ruta absoluta)
     if not os.path.isfile(pdf_path):
         logger.warning("PDF no existe: %s", pdf_path)
         _cerrar_modal_si_abierto(driver)
-        return None
+        return "pdf_no_existe"
 
     file_input.send_keys(os.path.abspath(pdf_path))
     logger.debug("PDF adjuntado al input file: %s", pdf_path)
@@ -376,7 +385,7 @@ def subir_pdf_adjunto(
     except NoSuchElementException:
         logger.warning("Botón 'Cargar PDF' no encontrado")
         _cerrar_modal_si_abierto(driver)
-        return None
+        return "boton_cargar_no_encontrado"
 
     # Esperar confirmación de subida exitosa
     exito = _esperar_confirmacion_subida(driver, wait)
@@ -385,7 +394,7 @@ def subir_pdf_adjunto(
         logger.warning("No se detectó confirmación de subida para %s", cedula)
         _diagnostic(driver, "subida_fail")
         _cerrar_modal_si_abierto(driver)
-        return None
+        return "sin_confirmacion"
 
     logger.info("PDF subido exitosamente para cédula %s", cedula)
     _cerrar_modal_si_abierto(driver)
@@ -589,19 +598,58 @@ def procesar_carga_pdfs(
     ya_cargados: list[str] = []
     pendientes: list[dict] = []
 
+    breaker = CircuitBreaker(umbral=5)
+    abortado_temprano: str | None = None
+    progreso_path = Path(config.DATA_DIR) / "resultados_sunu_parcial.json"
+    intentos_reinicio_navegador = 0
+    MAX_REINICIOS_NAVEGADOR = 2
+
+    def _guardar_progreso() -> None:
+        try:
+            with open(progreso_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"exitosos": exitosos, "ya_cargados": ya_cargados, "pendientes": pendientes},
+                    f, indent=2, ensure_ascii=False,
+                )
+        except OSError as e:
+            logger.debug("No se pudo guardar progreso parcial: %s", e)
+
     for idx, (pdf_path, cedula, fecha_item) in enumerate(pdf_info, 1):
         if deadline and time.monotonic() > deadline:
             logger.warning("Tiempo máximo de ejecución alcanzado. Abortando Módulo 3.")
             break
 
         if not _driver_vivo(driver):
-            logger.error("Driver de Selenium no responde. Abortando Módulo 3.")
-            break
+            if intentos_reinicio_navegador >= MAX_REINICIOS_NAVEGADOR:
+                logger.error(
+                    "Driver de Selenium no responde y se agotaron los reinicios "
+                    "(%d). Abortando Módulo 3.", MAX_REINICIOS_NAVEGADOR,
+                )
+                break
+            intentos_reinicio_navegador += 1
+            logger.warning(
+                "Driver de Selenium no responde. Reintentando navegador (%d/%d)…",
+                intentos_reinicio_navegador, MAX_REINICIOS_NAVEGADOR,
+            )
+            try:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                from modules.nube import init_browser, login as nube_login
+                driver = init_browser()
+                nube_login(driver)
+                wait = WebDriverWait(driver, 15)
+                logger.info("Navegador reiniciado correctamente, continuando lote…")
+            except Exception as e:
+                logger.error("No se pudo reiniciar el navegador: %s. Abortando Módulo 3.", e)
+                break
 
         if idx % 5 == 0:
             _heartbeat(driver, logger, f"lote_{idx}")
 
         logger.info("[%d/%d] Carga para cédula %s…", idx, len(pdf_info), cedula)
+        causa_fallo: str | None = None
 
         try:
             # ── 5a. Abrir perfil ──
@@ -614,6 +662,7 @@ def procesar_carga_pdfs(
                     "motivo": MotivoPendiente.PACIENTE_NO_ENCONTRADO,
                     "fecha": fecha_item.isoformat() if fecha_item else None,
                 })
+                causa_fallo = MotivoPendiente.PACIENTE_NO_ENCONTRADO.value
                 continue
 
             # ── 5b. Click pestaña Espirometría ──
@@ -632,6 +681,7 @@ def procesar_carga_pdfs(
                     "motivo": MotivoPendiente.FECHA_NO_ENCONTRADA,
                     "fecha": fecha_item.isoformat() if fecha_item else None,
                 })
+                causa_fallo = MotivoPendiente.FECHA_NO_ENCONTRADA.value
                 continue
 
             logger.debug("Fila encontrada con aria_id=%s", aria_id)
@@ -644,11 +694,17 @@ def procesar_carga_pdfs(
             elif res_upload == "ya_cargado":
                 ya_cargados.append(cedula)
             else:
+                motivo = (
+                    MotivoPendiente.MODAL_NO_ABRIO
+                    if res_upload == "modal_no_abrio"
+                    else MotivoPendiente.ERROR_SUBIDA_PDF
+                )
                 pendientes.append({
                     "cedula": cedula,
-                    "motivo": MotivoPendiente.ERROR_SUBIDA_PDF,
+                    "motivo": motivo,
                     "fecha": fecha_item.isoformat() if fecha_item else None,
                 })
+                causa_fallo = motivo.value
 
         except TimeoutException as e:
             logger.warning("Timeout procesando %s: %s", cedula, e)
@@ -657,6 +713,7 @@ def procesar_carga_pdfs(
                 "motivo": MotivoPendiente.TIMEOUT,
                 "fecha": fecha_item.isoformat() if fecha_item else None,
             })
+            causa_fallo = MotivoPendiente.TIMEOUT.value
             _cerrar_modal_si_abierto(driver)
             _diagnostic(driver, f"timeout_{cedula}")
 
@@ -667,8 +724,22 @@ def procesar_carga_pdfs(
                 "motivo": MotivoPendiente.ERROR_INESPERADO,
                 "fecha": fecha_item.isoformat() if fecha_item else None,
             })
+            causa_fallo = MotivoPendiente.ERROR_INESPERADO.value
             _cerrar_modal_si_abierto(driver)
             _diagnostic(driver, f"error_{cedula}")
+
+        finally:
+            # finally corre siempre, incluso cuando el bloque try hizo
+            # "continue" arriba (paciente no encontrado / fecha no encontrada)
+            # — si no, esos casos nunca guardarían progreso ni pasarían por
+            # el circuit breaker. El "break" de más abajo también es válido
+            # acá: si el breaker dispara, corta el "continue" pendiente.
+            _guardar_progreso()
+            alerta = breaker.registrar(ok=causa_fallo is None, causa=causa_fallo)
+            if alerta:
+                logger.critical(alerta)
+                abortado_temprano = alerta
+                break
 
     # ── Segunda pasada: reintentar pendientes recuperables ──
     MOTIVOS_REINTENTABLES = {
@@ -677,7 +748,9 @@ def procesar_carga_pdfs(
         MotivoPendiente.ERROR_INESPERADO,
         MotivoPendiente.MODAL_NO_ABRIO,
     }
-    retryables = [p for p in pendientes if p["motivo"] in MOTIVOS_REINTENTABLES]
+    retryables = [] if abortado_temprano else [
+        p for p in pendientes if p["motivo"] in MOTIVOS_REINTENTABLES
+    ]
 
     if retryables:
         logger.info(
@@ -745,8 +818,11 @@ def procesar_carga_pdfs(
             p["cedula"], p["motivo"],
         )
 
-    return {
+    resultado = {
         "exitosos": exitosos,
         "ya_cargados": ya_cargados,
         "pendientes": pendientes,
     }
+    if abortado_temprano:
+        resultado["abortado_temprano"] = abortado_temprano
+    return resultado

@@ -36,13 +36,57 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import uiautomation as uia
+import pyautogui
+
+# Bot desatendido (corre sin operador vigilando el mouse): el fail-safe de
+# esquina de pantalla de pyautogui solo genera falsos positivos aquí (el
+# cursor puede terminar en una esquina por RDP/pérdida de foco) y, al no
+# poder ser confirmado por nadie, termina abortando todo el lote.
+pyautogui.FAILSAFE = False
 
 log = logging.getLogger("bot_espirometrias.mirspiro")
+
+# ──────────────────────────────────────────────
+# Bindings ctypes para detectar la pantalla de bloqueo de Windows.
+#
+# IMPORTANTE: sin declarar argtypes/restype explícitamente, ctypes asume
+# tipos por defecto (c_int) para los HANDLE/HWND que devuelven estas
+# funciones — en Windows de 64 bits un HANDLE/HWND es un puntero de 64
+# bits, así que sin esta declaración el valor puede truncarse en
+# silencio (sin excepción) y todas las llamadas posteriores fallan
+# devolviendo 0/NULL. Esto causó que la detección de pantalla bloqueada
+# fallara en silencio el 2026-09-19 pese a "funcionar" en pruebas.
+try:
+    import ctypes
+    from ctypes import wintypes as _wt
+
+    _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
+
+    _user32.GetForegroundWindow.restype = _wt.HWND
+    _user32.GetForegroundWindow.argtypes = []
+
+    _user32.GetWindowThreadProcessId.restype = _wt.DWORD
+    _user32.GetWindowThreadProcessId.argtypes = [_wt.HWND, ctypes.POINTER(_wt.DWORD)]
+
+    _kernel32.OpenProcess.restype = _wt.HANDLE
+    _kernel32.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+
+    _kernel32.QueryFullProcessImageNameW.restype = _wt.BOOL
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        _wt.HANDLE, _wt.DWORD, _wt.LPWSTR, ctypes.POINTER(_wt.DWORD)
+    ]
+
+    _kernel32.CloseHandle.restype = _wt.BOOL
+    _kernel32.CloseHandle.argtypes = [_wt.HANDLE]
+except Exception:
+    _user32 = None
+    _kernel32 = None
 
 # ──────────────────────────────────────────────
 # Selectores UI por defecto (confirmados por volcado UIA real)
@@ -70,13 +114,24 @@ DEFAULT_SELECTORS: dict[str, Any] = {
 }
 
 
-def _build_pdf_filename(cedula: str) -> str:
-    return f"{cedula}.pdf"
+def _build_pdf_filename(cedula: str, fecha: date | None = None) -> str:
+    if fecha is None:
+        return f"{cedula}.pdf"
+    return f"{cedula}_{fecha.isoformat()}.pdf"
 
 
 def es_error_savepdf(error_str: str | None) -> bool:
-    """True si el error indica que savePdfBtn no apareció (modal de impresión no se abrió)."""
-    return "savePdfBtn" in error_str if error_str else False
+    """
+    True si el error indica que el flujo de impresión/guardado quedó roto
+    (savePdfBtn no apareció, o el diálogo nativo "Guardar como" no apareció
+    tras hacer clic en savePdfBtn). Ambos dejan un modal de impresión
+    colgado que se roba el foco de teclado y hace fallar como "no
+    encontrado" a TODOS los pacientes siguientes (incidente 2026-09-14),
+    así que ambos deben disparar la recuperación fuerte (reiniciar MirSpiro).
+    """
+    if not error_str:
+        return False
+    return "savePdfBtn" in error_str or "Guardar como" in error_str
 
 
 def _dump_uia_tree(control: uia.Control, max_depth: int = 6) -> str:
@@ -274,6 +329,42 @@ class MirSpiroAutomation:
             time.sleep(0.3)
         raise RuntimeError(f"Control con hijo no encontrado en ningún nivel: {child_criteria}")
 
+    def _traer_al_frente(self, control: uia.Control | None = None) -> bool:
+        """
+        Pone en primer plano la ventana top-level que contiene `control`
+        (por defecto la ventana principal).
+
+        Control.Click() hace clic en coordenadas de pantalla: si otra
+        ventana tapa a MirSpiro, el clic cae sobre esa otra ventana y no
+        pasa nada. Además Windows no deja que un proceso lanzado en
+        segundo plano (ej. desde el Programador de tareas) tome el foco
+        por sí solo, así que MirSpiro puede abrir DETRÁS de lo que esté
+        en pantalla. Incidente 2026-09-23: el modal de suscripción quedó
+        tapado por otra ventana, los clics en BtnContinue no llegaron, el
+        log dijo "cerrado" y el modal siguió bloqueando la ventana
+        principal (ni siquiera cerraba la app al final).
+        """
+        ctrl = control or self.main_window
+        if ctrl is None:
+            return False
+        try:
+            top = ctrl.GetTopLevelControl() or ctrl
+            hwnd = top.NativeWindowHandle
+            for intento in range(3):
+                if uia.GetForegroundWindow() == hwnd:
+                    return True
+                if intento == 1:
+                    # SetForegroundWindow falla si nuestro proceso no tiene
+                    # el foco; un toque de ALT levanta ese bloqueo de Windows.
+                    pyautogui.press("alt")
+                top.SetActive(waitTime=0.3)
+            if uia.GetForegroundWindow() == hwnd:
+                return True
+            log.warning("No se pudo traer al frente la ventana '%s'", top.Name)
+        except Exception as e:
+            log.warning("Error al traer MirSpiro al frente: %s", e)
+        return False
+
     @staticmethod
     def _collect_children(parent, max_depth=10, _depth=0, _results=None):
         """Recolecta todos los controles hijos recursivamente."""
@@ -288,9 +379,118 @@ class MirSpiroAutomation:
 
     # ── 1. Conexión / apertura ────────────────────────────
 
+    def pantalla_bloqueada(self) -> bool:
+        """
+        Detecta si la sesión de Windows está bloqueada (pantalla de bloqueo).
+
+        Con la sesión bloqueada, Windows no entrega input sintético
+        (mouse/teclado, ni SendKeys de UIA) a las aplicaciones del
+        escritorio interactivo — toda la automatización de MirSpiro
+        queda inutilizada hasta que alguien desbloquee la sesión.
+
+        Incidente 2026-09-03/04: la sesión quedó bloqueada durante la
+        corrida de las 21:00 y el bot agotó 15-28 min reintentando cada
+        paciente (0% éxito) antes de rendirse, sin ninguna señal clara
+        de la causa real. Este chequeo permite fallar rápido y con un
+        mensaje explícito en vez de agotar el lote completo en vano.
+
+        Incidente 2026-09-15: este chequeo devolvió False mientras la
+        pantalla SÍ estaba bloqueada (confirmado por screenshot), dejando
+        que 5 pacientes fallaran antes de que el circuit breaker genérico
+        cortara la corrida. La causa probable: la enumeración de UIA
+        (uia.GetRootControl().GetChildren()) es una llamada COM pesada que
+        puede fallar transitoriamente, y el try/except silencioso lo
+        interpretaba como "no bloqueada". Se agregó un chequeo primario
+        vía API nativa de Windows (proceso en primer plano).
+
+        Incidente 2026-09-19: ese chequeo nativo TAMBIÉN falló en
+        silencio (confirmado de nuevo por screenshot) porque las llamadas
+        ctypes no declaraban argtypes/restype — en Windows de 64 bits un
+        HWND/HANDLE es un puntero de 64 bits, y sin esa declaración
+        ctypes asume el default de 32 bits y trunca el valor sin lanzar
+        excepción, así que OpenProcess terminaba recibiendo un handle
+        basura y fallando silenciosamente. Los bindings ahora declaran
+        argtypes/restype explícitamente a nivel de módulo (_user32/_kernel32).
+        """
+        try:
+            if _user32 is not None and _kernel32 is not None:
+                hwnd = _user32.GetForegroundWindow()
+                if hwnd:
+                    pid = _wt.DWORD()
+                    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                    hproc = _kernel32.OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value
+                    )
+                    if hproc:
+                        try:
+                            buf = ctypes.create_unicode_buffer(260)
+                            size = _wt.DWORD(260)
+                            ok = _kernel32.QueryFullProcessImageNameW(
+                                hproc, 0, buf, ctypes.byref(size)
+                            )
+                            if ok:
+                                exe_name = buf.value.lower()
+                                if "lockapp.exe" in exe_name or "logonui.exe" in exe_name:
+                                    return True
+                        finally:
+                            _kernel32.CloseHandle(hproc)
+        except Exception:
+            pass
+
+        # Respaldo: método anterior por UIA, con reintentos por si la
+        # enumeración falla transitoriamente (COM/threading).
+        #
+        # Incidente 2026-09-30: aparece otra variante más, 'LockScreenBackstopFrame'
+        # (una ventana de respaldo/transición, probablemente ligada a
+        # desconexiones de la sesión de AnyDesk visible en la barra de
+        # tareas de esta máquina), distinta de 'Windows.UI.Core.CoreWindow'.
+        # Con ella presente, el input tampoco llega a MirSpiro aunque esta
+        # ventana en particular no sea la que tiene el foco — así que
+        # cualquier clase que contenga "lockscreen" cuenta como bloqueo,
+        # sin exigir además que tenga el foco.
+        for intento in range(3):
+            try:
+                for w in uia.GetRootControl().GetChildren():
+                    class_name = (w.ClassName or "")
+                    if class_name == "Windows.UI.Core.CoreWindow":
+                        name = (w.Name or "").lower()
+                        if "bloqueo" in name or "lock" in name:
+                            return True
+                    elif "lockscreen" in class_name.lower():
+                        return True
+                return False
+            except Exception:
+                time.sleep(0.3)
+        return False
+
     def conectar(self, timeout: float = 30) -> None:
         """Inicia MirSpiro, cierra el modal de suscripción y localiza la ventana principal."""
+        if self.pantalla_bloqueada():
+            raise RuntimeError(
+                "La sesión de Windows está bloqueada (pantalla de bloqueo). "
+                "No es posible automatizar MirSpiro (mouse/teclado) hasta "
+                "que alguien desbloquee la sesión."
+            )
+
+        title_re = self.selectors["main_window_title"]
+
         if self.executable_path:
+            # Si alguien dejó MirSpiro abierto, lanzar otra instancia encima
+            # deja al bot agarrado a la ventana vieja mientras el modal de
+            # suscripción de la nueva aparece y desaparece: el clic en
+            # BtnContinue revienta con un COMError y se pierde la corrida
+            # entera (incidente 2026-09-29: 31 pacientes sin procesar).
+            # Se cierra la instancia previa para arrancar siempre limpio.
+            if self._mirspiro_en_ejecucion():
+                log.warning(
+                    "MirSpiro ya estaba abierto al iniciar; cerrándolo para arrancar limpio"
+                )
+                self.main_window = self._buscar_ventana_principal(title_re, timeout=3)
+                self.cerrar_app()
+                self.main_window = None
+                time.sleep(2)
+
             log.info("Iniciando MirSpiro desde %s", self.executable_path)
             import subprocess
             subprocess.Popen(self.executable_path)
@@ -298,25 +498,31 @@ class MirSpiroAutomation:
             log.info("Conectando a MirSpiro ya en ejecución…")
 
         # ── Localizar ventana principal primero ──
-        title_re = self.selectors["main_window_title"]
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            for w in uia.GetRootControl().GetChildren():
-                if w.ControlTypeName == "WindowControl" and title_re in (w.Name or ""):
-                    self.main_window = w
-                    break
-            if self.main_window:
-                break
-            time.sleep(0.5)
+        self.main_window = self._buscar_ventana_principal(title_re, timeout)
 
         if not self.main_window:
             raise RuntimeError(f"No se encontró ventana con título '{title_re}'")
         log.info("Ventana principal: '%s'", self.main_window.Name)
+        self._traer_al_frente()
 
         # ── Cerrar Banner de versión gratuita (UIA) ──
         log.info("Cerrando banner de versión gratuita…")
         self._cerrar_startup_modal()
         log.info("Banner procesado, continuando…")
+
+    @staticmethod
+    def _buscar_ventana_principal(title_re: str, timeout: float) -> uia.Control | None:
+        """Espera hasta `timeout` s a que exista la ventana principal de MirSpiro."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                for w in uia.GetRootControl().GetChildren():
+                    if w.ControlTypeName == "WindowControl" and title_re in (w.Name or ""):
+                        return w
+            except Exception:
+                pass
+            time.sleep(0.5)
+        return None
 
     # ── 1a. Cierre del Banner de versión gratuita ────────
 
@@ -349,28 +555,41 @@ class MirSpiroAutomation:
                 timeout=8,
             )
             log.info("Click en 'Continuar' (BtnContinue)")
+            self._traer_al_frente(btn)
             btn.Click()
             time.sleep(1)
 
             # Verificar que desapareció — reintentar si sigue abierto
+            for _ in range(2):
+                try:
+                    btn = self._find_control_anywhere(
+                        {"auto_id": sel["continue_button_auto_id"]},
+                        timeout=3,
+                    )
+                except RuntimeError:
+                    log.info("Modal de suscripción cerrado")
+                    return
+                log.warning("BtnContinue sigue presente, reintentando clic…")
+                self._traer_al_frente(btn)
+                btn.Click()
+                time.sleep(1)
             try:
                 self._find_control_anywhere(
                     {"auto_id": sel["continue_button_auto_id"]},
-                    timeout=3,
-                )
-                log.warning("BtnContinue sigue presente, reintentando clic…")
-                btn = self._find_control_anywhere(
-                    {"auto_id": sel["continue_button_auto_id"]},
                     timeout=2,
                 )
-                btn.Click()
-                time.sleep(1)
             except RuntimeError:
-                pass
-            log.info("Modal de suscripción cerrado")
+                log.info("Modal de suscripción cerrado")
+                return
+            log.error("El modal de suscripción sigue abierto tras 3 clics en BtnContinue")
+            self._diagnostic("modal_suscripcion_no_cierra")
             return
         except RuntimeError:
             log.info("BtnContinue no encontrado por UIA")
+        except Exception as e:
+            # El botón puede desaparecer entre encontrarlo y hacer clic; UIA
+            # lanza entonces un COMError, que no debe tumbar todo el módulo.
+            log.warning("Error de UIA al cerrar el modal de suscripción: %s", e)
 
         # Último recurso: pyautogui sobre coordenadas del modal (top-level window)
         import pyautogui
@@ -383,12 +602,18 @@ class MirSpiroAutomation:
                             w, {"auto_id": sel["continue_button_auto_id"]}, timeout=1
                         )
                         rect = btn.BoundingRectangle
-                        if rect:
+                        if rect and rect.width() > 0 and rect.height() > 0:
                             cx = (rect.left + rect.right) // 2
                             cy = (rect.top + rect.bottom) // 2
                             pyautogui.click(cx, cy)
                             time.sleep(1)
                             log.info("Modal cerrado (fallback coordenadas de BtnContinue)")
+                        else:
+                            log.debug(
+                                "BtnContinue encontrado pero sin tamaño visible (rect=%s), "
+                                "ignorando para no hacer clic en (0,0)",
+                                rect,
+                            )
                         return
                     except RuntimeError:
                         continue
@@ -409,6 +634,7 @@ class MirSpiroAutomation:
 
         # 1. Traer MirSpiro al frente y enfocar el campo de búsqueda
         import pyautogui
+        self._traer_al_frente()
         try:
             self.main_window.SetFocus()
             time.sleep(0.2)
@@ -484,9 +710,9 @@ class MirSpiroAutomation:
 
     # ── 3. Imprimir → Guardar PDF ─────────────────────────
 
-    def exportar_pdf(self, cedula: str) -> str:
+    def exportar_pdf(self, cedula: str, fecha: date | None = None) -> str:
         sel = self.selectors
-        pdf_name = _build_pdf_filename(cedula)
+        pdf_name = _build_pdf_filename(cedula, fecha)
         pdf_path = self.output_dir / pdf_name
         log.info("Exportando PDF: %s", pdf_path)
 
@@ -555,11 +781,30 @@ class MirSpiroAutomation:
         log.debug("Modal de impresión detectado (savePdfBtn visible)")
 
     def _click_guardar_pdf(self) -> None:
-        """Click en 'Guardar PDF' (AutoId='savePdfBtn') dentro del modal de impresión vía UIA."""
+        """Click en 'Guardar PDF' (AutoId='savePdfBtn') dentro del modal de impresión vía UIA.
+
+        El botón existe en el árbol UIA desde que se abre el modal, pero
+        queda deshabilitado (IsEnabled=False) mientras la vista previa del
+        examen todavía está cargando (spinner visible); un clic en ese
+        estado no hace nada y el diálogo "Guardar como" nunca aparece.
+        Hay que esperar a que se habilite, no solo a que exista.
+        """
+        deadline = time.monotonic() + 15
         btn = self._find_control_anywhere(
             {"auto_id": self.selectors["save_pdf_auto_id"]},
             timeout=5,
         )
+        while not btn.IsEnabled and time.monotonic() < deadline:
+            time.sleep(0.3)
+            btn = self._find_control_anywhere(
+                {"auto_id": self.selectors["save_pdf_auto_id"]},
+                timeout=2,
+            )
+        if not btn.IsEnabled:
+            raise RuntimeError(
+                "savePdfBtn siguió deshabilitado tras esperar "
+                "(vista previa del examen no terminó de cargar)"
+            )
         btn.Click()
         log.info("Click en 'Guardar PDF' (savePdfBtn)")
 
@@ -766,7 +1011,7 @@ class MirSpiroAutomation:
 
     # ── 6. Flujo completo ─────────────────────────────────
 
-    def procesar_paciente(self, cedula: str) -> dict:
+    def procesar_paciente(self, cedula: str, fecha: date | None = None) -> dict:
         """Busca paciente, exporta PDF y cierra modal. Requiere conectar() antes."""
         result: dict = {"success": False, "pdf_path": None, "error": None}
         try:
@@ -774,7 +1019,7 @@ class MirSpiroAutomation:
             time.sleep(0.5)
             if not self._paciente_encontrado():
                 raise RuntimeError("Paciente no encontrado en MirSpiro")
-            pdf_path = self.exportar_pdf(cedula)
+            pdf_path = self.exportar_pdf(cedula, fecha)
             result["success"] = True
             result["pdf_path"] = pdf_path
         except Exception as e:
@@ -784,8 +1029,18 @@ class MirSpiroAutomation:
         return result
 
     def limpiar_estado(self) -> None:
-        """Intenta cerrar modales abiertos para dejar la app en estado base."""
-        import pyautogui
+        """Intenta cerrar modales abiertos para dejar la app en estado base.
+
+        Es limpieza de "mejor esfuerzo" entre reintentos: nunca debe
+        propagar una excepción, o abortaría el lote completo de pacientes
+        por un fallo aislado al cerrar un modal.
+        """
+        try:
+            self._limpiar_estado_impl()
+        except Exception as e:
+            log.warning("limpiar_estado falló (ignorado): %s", e)
+
+    def _limpiar_estado_impl(self) -> None:
         time.sleep(0.5)
 
         presses = 3
@@ -872,10 +1127,60 @@ class MirSpiroAutomation:
             self._diagnostic("reinicio_fail")
             return False
 
-    def cerrar_app(self) -> None:
-        """Cierra MirSpiro."""
+    @staticmethod
+    def _mirspiro_en_ejecucion() -> bool:
+        import subprocess
+        # Se compara en bytes: tasklist responde en el codepage OEM de la
+        # consola ("INFORMACIÓN: no hay tareas…"), que no es UTF-8 y rompía
+        # la decodificación con PYTHONUTF8=1.
         try:
-            if self.main_window:
-                self.main_window.GetWindowPattern().Close()
+            out = subprocess.run(
+                ["tasklist", "/fi", "imagename eq MIR Spiro.exe", "/nh"],
+                capture_output=True, timeout=10,
+            ).stdout
+            return b"MIR Spiro.exe" in (out or b"")
         except Exception:
-            pass
+            return False
+
+    def cerrar_app(self) -> None:
+        """
+        Cierra MirSpiro y verifica que el proceso terminó.
+
+        En la versión gratuita, cerrar la ventana vuelve a mostrar el modal
+        de suscripción y la app no sale hasta pulsar "Continuar". Si
+        MirSpiro queda abierto, la corrida del día siguiente arranca sobre
+        esa instancia vieja con el modal encima, así que como último
+        recurso se fuerza el cierre.
+        """
+        if self.main_window:
+            try:
+                self._traer_al_frente()
+                self.main_window.GetWindowPattern().Close()
+            except Exception:
+                pass
+
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                if not self._mirspiro_en_ejecucion():
+                    log.info("MirSpiro cerrado")
+                    return
+                try:
+                    btn = self._find_control_anywhere(
+                        {"auto_id": self.selectors["continue_button_auto_id"]},
+                        timeout=1,
+                    )
+                    log.info("Modal de suscripción al cerrar: click en 'Continuar'")
+                    self._traer_al_frente(btn)
+                    btn.Click()
+                except Exception:
+                    # Sin modal a la vista y la app sigue viva: el Close
+                    # anterior lo bloqueó un modal que ya se cerró; repetirlo.
+                    try:
+                        self.main_window.GetWindowPattern().Close()
+                    except Exception:
+                        pass
+                time.sleep(1)
+
+        if self._mirspiro_en_ejecucion():
+            log.warning("MirSpiro no se cerró por las buenas; forzando cierre")
+            self._matar_mirspiro()
