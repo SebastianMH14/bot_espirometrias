@@ -74,6 +74,11 @@ def _build_pdf_filename(cedula: str) -> str:
     return f"{cedula}.pdf"
 
 
+def es_error_savepdf(error_str: str | None) -> bool:
+    """True si el error indica que savePdfBtn no apareció (modal de impresión no se abrió)."""
+    return "savePdfBtn" in error_str if error_str else False
+
+
 def _dump_uia_tree(control: uia.Control, max_depth: int = 6) -> str:
     """Retorna un dump texto del árbol UIA a partir de control."""
     lines: list[str] = []
@@ -240,6 +245,35 @@ class MirSpiroAutomation:
             time.sleep(0.3)
         raise RuntimeError(f"Control no encontrado en ningún nivel: {condition}")
 
+    def _find_control_with_child_anywhere(
+        self,
+        child_criteria: dict,
+        timeout: float = 5,
+    ) -> uia.Control:
+        """Busca un control con hijo que cumpla child_criteria, en main_window y root."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                return self._find_control_with_child(
+                    self.main_window, child_criteria, timeout=1
+                )
+            except RuntimeError:
+                pass
+            try:
+                root = uia.GetRootControl()
+                for w in root.GetChildren():
+                    if w.ControlTypeName == "WindowControl":
+                        try:
+                            return self._find_control_with_child(
+                                w, child_criteria, timeout=1
+                            )
+                        except RuntimeError:
+                            continue
+            except Exception:
+                pass
+            time.sleep(0.3)
+        raise RuntimeError(f"Control con hijo no encontrado en ningún nivel: {child_criteria}")
+
     @staticmethod
     def _collect_children(parent, max_depth=10, _depth=0, _results=None):
         """Recolecta todos los controles hijos recursivamente."""
@@ -304,34 +338,63 @@ class MirSpiroAutomation:
         time.sleep(wait_time)
 
         # Buscar en main_window y root simultáneamente (el modal puede estar en cualquier nivel)
+        self._cerrar_modal_suscripcion()
+
+    def _cerrar_modal_suscripcion(self) -> None:
+        """Cierra el modal de suscripción (BtnContinue) si está presente."""
+        sel = self.selectors
         try:
             btn = self._find_control_anywhere(
                 {"auto_id": sel["continue_button_auto_id"]},
-                timeout=10,
+                timeout=8,
             )
             log.info("Click en 'Continuar' (BtnContinue)")
             btn.Click()
             time.sleep(1)
-            log.info("Modal de inicio cerrado")
+
+            # Verificar que desapareció — reintentar si sigue abierto
+            try:
+                self._find_control_anywhere(
+                    {"auto_id": sel["continue_button_auto_id"]},
+                    timeout=3,
+                )
+                log.warning("BtnContinue sigue presente, reintentando clic…")
+                btn = self._find_control_anywhere(
+                    {"auto_id": sel["continue_button_auto_id"]},
+                    timeout=2,
+                )
+                btn.Click()
+                time.sleep(1)
+            except RuntimeError:
+                pass
+            log.info("Modal de suscripción cerrado")
             return
         except RuntimeError:
-            log.info("BtnContinue no encontrado por UIA, usando fallback…")
+            log.info("BtnContinue no encontrado por UIA")
 
-        # Último recurso: pyautogui sobre coordenadas relativas
+        # Último recurso: pyautogui sobre coordenadas del modal (top-level window)
         import pyautogui
-
-        rect = self.main_window.BoundingRectangle
-        if rect:
-            win_w = rect.right - rect.left
-            win_h = rect.bottom - rect.top
-            cx = rect.left + int(win_w * 0.645)
-            cy = rect.top + int(win_h * 0.88)
-            log.info("Fallback: click en 'Continuar' en (%d, %d)", cx, cy)
-            pyautogui.click(cx, cy)
-            time.sleep(1)
-            log.info("Modal cerrado (fallback coordenadas)")
-        else:
-            log.warning("No se pudieron obtener bounds, no se cerró el modal")
+        try:
+            root = uia.GetRootControl()
+            for w in root.GetChildren():
+                if w.ControlTypeName == "WindowControl" and not w.Name:
+                    try:
+                        btn = self._find_control(
+                            w, {"auto_id": sel["continue_button_auto_id"]}, timeout=1
+                        )
+                        rect = btn.BoundingRectangle
+                        if rect:
+                            cx = (rect.left + rect.right) // 2
+                            cy = (rect.top + rect.bottom) // 2
+                            pyautogui.click(cx, cy)
+                            time.sleep(1)
+                            log.info("Modal cerrado (fallback coordenadas de BtnContinue)")
+                        return
+                    except RuntimeError:
+                        continue
+        except Exception:
+            pass
+        log.warning("No se pudo cerrar el modal de suscripción")
 
     # ── 2. Búsqueda de paciente ───────────────────────────
 
@@ -351,6 +414,7 @@ class MirSpiroAutomation:
             time.sleep(0.2)
         except Exception:
             pass
+        self._asegurar_pantalla_inicio()
         search = self._retry(self._find_search_field, sel)
         try:
             search.SetFocus()
@@ -385,6 +449,33 @@ class MirSpiroAutomation:
         time.sleep(0.3)
         log.info("Búsqueda ejecutada para %s", cedula)
 
+    def _asegurar_pantalla_inicio(self) -> None:
+        """Garantiza que la app esté en 'Inicio' (donde vive ptbSearch).
+
+        El 2026-10-14 el cierre del banner falló y la app quedó en 'Ajustes':
+        ptbSearch no existe allí y todos los reintentos fallaron. Si el campo
+        de búsqueda no está, se pulsa el botón 'Inicio' del menú principal.
+        """
+        aid = self.selectors["search_field_auto_id"]
+        try:
+            self._find_control(self.main_window, {"auto_id": aid}, timeout=2)
+            return
+        except RuntimeError:
+            pass
+
+        log.warning("ptbSearch no visible; navegando a 'Inicio'…")
+        self._cerrar_modal_suscripcion()
+        try:
+            inicio = self._find_control_with_child(
+                self.main_window, {"name": "Inicio"}, timeout=3
+            )
+            inicio.Click()
+            time.sleep(1.5)
+            self._find_control(self.main_window, {"auto_id": aid}, timeout=5)
+            log.info("Pantalla 'Inicio' restablecida")
+        except RuntimeError:
+            log.warning("No se pudo restablecer la pantalla 'Inicio'")
+
     def _find_search_field(self, sel: dict) -> uia.Control:
         aid = sel.get("search_field_auto_id")
         if aid:
@@ -415,30 +506,57 @@ class MirSpiroAutomation:
         return str(pdf_path.resolve())
 
     def _click_imprimir(self, sel: dict) -> None:
-        """Click en el botón 'Imprimir' (AutoId='printButton') vía UIA."""
+        """Click en 'Imprimir' (printButton) — Invoke si disponible, fallback a Click."""
+        # Asegurar que ningún modal esté bloqueando la ventana principal
+        self._cerrar_modal_suscripcion()
+
         btn = self._retry(
             self._find_control,
             self.main_window,
             {"auto_id": sel["print_button_auto_id"]},
         )
-        btn.Click()
-        log.info("Click en 'Imprimir' (printButton)")
-        time.sleep(1)
+        # Intentar Invoke pattern primero (más fiable para controles custom)
+        try:
+            import uiautomation as uia
+            pattern = btn.GetPattern(uia.PatternID.Invoke)
+            if pattern:
+                pattern.Invoke()
+                log.info("Invoke en 'Imprimir' (printButton)")
+            else:
+                btn.Click()
+                log.info("Click en 'Imprimir' (printButton)")
+        except Exception:
+            btn.Click()
+            log.info("Click en 'Imprimir' (printButton)")
+        time.sleep(2)
+
+        # Volcado diagnóstico para ver qué abrió el clic
+        self._dump_arbol_actual("post_click_imprimir")
+
+    def _dump_arbol_actual(self, tag: str) -> None:
+        """Guarda volcado UIA del escritorio para diagnóstico."""
+        try:
+            root = uia.GetRootControl()
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            tree = _dump_uia_tree(root, max_depth=6)
+            path = self._debug_dir / f"{ts}_{tag}.txt"
+            path.write_text(tree, encoding="utf-8")
+            log.debug("Volcado UIA guardado: %s", path)
+        except Exception as exc:
+            log.debug("No se pudo guardar volcado UIA: %s", exc)
 
     def _esperar_modal_impresion(self) -> None:
         """Espera a que el modal de impresión esté presente (savePdfBtn visible)."""
         log.info("Esperando modal de impresión…")
-        self._find_control(
-            self.main_window,
+        self._find_control_anywhere(
             {"auto_id": self.selectors["save_pdf_auto_id"]},
-            timeout=8,
+            timeout=15,
         )
         log.debug("Modal de impresión detectado (savePdfBtn visible)")
 
     def _click_guardar_pdf(self) -> None:
         """Click en 'Guardar PDF' (AutoId='savePdfBtn') dentro del modal de impresión vía UIA."""
-        btn = self._find_control(
-            self.main_window,
+        btn = self._find_control_anywhere(
             {"auto_id": self.selectors["save_pdf_auto_id"]},
             timeout=5,
         )
@@ -531,13 +649,12 @@ class MirSpiroAutomation:
         Cierra el modal de impresión haciendo clic en 'Cancelar' vía UIA.
 
         Localiza el DesertImagelessButton cuyo TextBlock hijo tiene
-        Name='Cancelar', dentro del modal. Verifica que el modal
-        desaparezca del árbol tras el clic.
+        Name='Cancelar', en main_window o ventanas top-level.
+        Verifica que el modal desaparezca del árbol tras el clic.
         """
         sel = self.selectors
 
-        cancel_btn = self._find_control_with_child(
-            self.main_window,
+        cancel_btn = self._find_control_with_child_anywhere(
             {"name": sel["cancel_button_child_name"]},
             timeout=5,
         )
@@ -547,8 +664,7 @@ class MirSpiroAutomation:
 
         # Verificar que savePdfBtn ya no esté visible (modal cerrado)
         try:
-            self._find_control(
-                self.main_window,
+            self._find_control_anywhere(
                 {"auto_id": sel["save_pdf_auto_id"]},
                 timeout=3,
             )
@@ -722,6 +838,39 @@ class MirSpiroAutomation:
             pass
 
         log.info("Estado limpiado después de fallo")
+
+    def _matar_mirspiro(self) -> None:
+        """Mata todos los procesos de MirSpiro vía taskkill."""
+        import subprocess
+        log.info("Matando procesos de MirSpiro…")
+        try:
+            subprocess.run(
+                ["taskkill", "/f", "/im", "MIR Spiro.exe"],
+                capture_output=True, timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            log.warning("taskkill agotó tiempo de espera")
+        except Exception as e:
+            log.warning("Error al matar MirSpiro: %s", e)
+        time.sleep(2)
+
+    def reiniciar(self) -> bool:
+        """
+        Mata MirSpiro, lo relanza desde cero y reconecta.
+        Retorna True si se recuperó exitosamente.
+        """
+        log.info("=== REINICIANDO MirSpiro ===")
+        self._matar_mirspiro()
+        self.main_window = None
+        time.sleep(2)
+        try:
+            self.conectar()
+            log.info("MirSpiro reiniciado exitosamente")
+            return True
+        except Exception as e:
+            log.error("Error al reiniciar MirSpiro: %s", e)
+            self._diagnostic("reinicio_fail")
+            return False
 
     def cerrar_app(self) -> None:
         """Cierra MirSpiro."""

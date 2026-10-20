@@ -18,6 +18,7 @@ import time
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import logging
@@ -52,6 +53,13 @@ def _diagnostic(driver, tag: str) -> None:
         pass
 
 
+def _build_pdf_filename(cedula: str, fecha: date | None = None) -> str:
+    """Construye el nombre del PDF. Sin fecha → solo cédula (backward compat)."""
+    if fecha is None:
+        return f"{cedula}.pdf"
+    return f"{cedula}_{fecha.isoformat()}.pdf"
+
+
 class MotivoPendiente(str, Enum):
     """Causas por las que un paciente queda sin procesar en Fase 3."""
     PACIENTE_NO_ENCONTRADO = "PACIENTE_NO_ENCONTRADO"
@@ -67,29 +75,69 @@ class MotivoPendiente(str, Enum):
 
 def abrir_paciente(driver: WebDriver, wait: WebDriverWait, cedula: str) -> None:
     """
-    Navega a la lista de pacientes, busca por cédula y abre el perfil.
+    Navega a /pacientes, busca por cédula usando el buscador global
+    ("Búsqueda global de pacientes", widget pgs__*) y abre el perfil.
+
+    Nota: Sunu rediseñó /pacientes (≈2026-08-31): el listado ul#lista-pacientes
+    fue reemplazado por una tabla paginada (#pacientes-table) + un buscador
+    global tipo modal (button.pgs__trigger → input.pgs__input → resultados en
+    #patient-global-search-list → enlace "Abrir perfil" a /pacientes/{id}).
+    El perfil del paciente en sí (pestañas, tabla de espirometría) no cambió.
 
     Raises:
         TimeoutException: si no se encuentra el paciente.
     """
     driver.get(URL_PACIENTES)
-    inp = wait.until(
-        EC.presence_of_element_located(
-            (By.CSS_SELECTOR, "input[type='search']"))
-    )
     cedula_num = re.sub(r"[^\d]", "", cedula)
-    inp.clear()
-    inp.send_keys(cedula_num)
 
-    resultado = wait.until(
-        EC.element_to_be_clickable(
-            (By.XPATH,
-             f"//ul[@id='lista-pacientes']//a[contains(@class,'list-group-item') "
-             f"and contains(.,'{cedula_num}')]")
-        )
+    trigger = wait.until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, "button.pgs__trigger"))
     )
-    driver.execute_script("arguments[0].click();", resultado)
-    logger.debug("Paciente abierto: %s", cedula_num)
+    trigger.click()
+
+    pgs_input = wait.until(
+        EC.visibility_of_element_located((By.CSS_SELECTOR, "input.pgs__input"))
+    )
+    pgs_input.send_keys(cedula_num)
+
+    # Esperar un estado terminal real: hay resultados, o el widget confirma
+    # explícitamente que no encontró nada. Cualquier otro texto (contador de
+    # caracteres, "Escribe para buscar", etc.) es transitorio y no es fiable.
+    wait.until(
+        lambda d: d.find_elements(
+            By.CSS_SELECTOR, "#patient-global-search-list button.pgs__row"
+        )
+        or "No encontramos" in d.find_element(
+            By.ID, "patient-global-search-list"
+        ).text
+    )
+
+    resultados = driver.find_elements(
+        By.CSS_SELECTOR, "#patient-global-search-list button.pgs__row"
+    )
+    resultado = None
+    for r in resultados:
+        try:
+            doc_text = r.find_element(By.CSS_SELECTOR, ".pgs__row-document").text
+        except NoSuchElementException:
+            continue
+        if re.sub(r"[^\d]", "", doc_text) == cedula_num:
+            resultado = r
+            break
+
+    if resultado is None:
+        raise TimeoutException(
+            f"Paciente {cedula_num} no encontrado en búsqueda global de Sunu"
+        )
+
+    resultado.click()
+    logger.debug("Resultado de búsqueda global clickeado: %s", cedula_num)
+
+    perfil_link = wait.until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, "a.pgs__open-profile"))
+    )
+    perfil_link.click()
+    logger.debug("Perfil abierto vía búsqueda global: %s", cedula_num)
 
     wait.until(
         EC.presence_of_element_located(
@@ -152,6 +200,29 @@ def buscar_fila_espirometria(
         logger.warning("No se encontró la tabla de espirometrías")
         return None, None
 
+    # La tabla se llena por AJAX tras abrir la pestaña: justo después del clic las
+    # filas existen pero sus celdas están vacías (o no visibles, .text == ""),
+    # lo que daba falsos FECHA_NO_ENCONTRADA. Esperar a ver alguna fecha o a que
+    # DataTables confirme que no hay registros.
+    patron_fecha = re.compile(r"\d{2}/\d{2}/\d{4}")
+
+    def _tabla_cargada(d) -> bool:
+        for fila in d.find_elements(By.CSS_SELECTOR, "#table tbody tr"):
+            celdas = fila.find_elements(By.TAG_NAME, "td")
+            if celdas and patron_fecha.fullmatch(celdas[0].text.strip()):
+                return True
+        # #table puede repetirse en pestañas ocultas: solo cuenta el aviso visible
+        return any(
+            e.is_displayed()
+            for e in d.find_elements(By.CSS_SELECTOR, "#table tbody td.dataTables_empty")
+        )
+
+    try:
+        WebDriverWait(driver, 10).until(_tabla_cargada)
+    except TimeoutException:
+        logger.warning("La tabla de espirometrías no mostró registros tras 10s")
+        _diagnostic(driver, "tabla_espirometria_vacia")
+
     max_paginas = 20
     for _ in range(max_paginas):
         fila, aria_id = _buscar_en_pagina_actual(driver, fecha_str)
@@ -208,12 +279,45 @@ def _ir_siguiente_pagina(driver: WebDriver, wait: WebDriverWait) -> bool:
 
 # ── 4. Subida de PDF en modal de adjuntos ──────────────────
 
+def _ya_cargado(driver: WebDriver) -> bool:
+    """Detecta si el modal de adjuntos muestra que el PDF ya fue cargado previamente.
+
+    Cuando ya existe un adjunto, el modal reemplaza el input de subida por
+    div.adjuntos-formato-proceso (tabla de estado + iframe.visorPdfAdjuntoFormato
+    con el PDF cargado, pendiente de lectura/firma).
+    """
+    try:
+        driver.find_element(
+            By.CSS_SELECTOR,
+            "div.adjuntos-formato-proceso, iframe.visorPdfAdjuntoFormato",
+        )
+        return True
+    except NoSuchElementException:
+        pass
+    try:
+        body = driver.find_element(By.CSS_SELECTOR, "div.modal-body")
+        texto = (body.text or "").lower()
+        indicios = ["ya cargado", "archivo cargado", "adjunto cargado", "cargado anteriormente"]
+        if any(i in texto for i in indicios):
+            return True
+    except Exception:
+        pass
+    try:
+        driver.find_element(
+            By.CSS_SELECTOR, "a.adjunto-link, a.btnVerArchivo, a.link-adjunto"
+        )
+        return True
+    except NoSuchElementException:
+        pass
+    return False
+
+
 def subir_pdf_adjunto(
     driver: WebDriver,
     wait: WebDriverWait,
     cedula: str,
     pdf_path: str,
-) -> bool:
+) -> str | None:
     """
     Abre el modal de adjuntos desde la fila de espirometría y sube el PDF.
 
@@ -221,7 +325,9 @@ def subir_pdf_adjunto(
         pdf_path: ruta absoluta al archivo PDF {cedula}.pdf.
 
     Returns:
-        True si la subida se completó exitosamente, False en caso de error.
+        "ok" si se subió correctamente,
+        "ya_cargado" si el PDF ya estaba cargado previamente,
+        None en caso de error.
     """
     # Buscar el botón de adjuntos (ya debería estar visible)
     try:
@@ -232,7 +338,7 @@ def subir_pdf_adjunto(
         logger.debug("Modal de adjuntos abierto")
     except NoSuchElementException:
         logger.warning("Botón de adjuntos no encontrado")
-        return False
+        return None
 
     # Esperar que el modal se abra y el input file esté presente
     try:
@@ -242,16 +348,20 @@ def subir_pdf_adjunto(
             )
         )
     except TimeoutException:
+        if _ya_cargado(driver):
+            logger.info("PDF ya cargado previamente para %s", cedula)
+            _cerrar_modal_si_abierto(driver)
+            return "ya_cargado"
         logger.warning("Modal no se abrió o input file no encontrado")
         _diagnostic(driver, "modal_no_abrio")
         _cerrar_modal_si_abierto(driver)
-        return False
+        return None
 
     # Adjuntar el PDF (ruta absoluta)
     if not os.path.isfile(pdf_path):
         logger.warning("PDF no existe: %s", pdf_path)
         _cerrar_modal_si_abierto(driver)
-        return False
+        return None
 
     file_input.send_keys(os.path.abspath(pdf_path))
     logger.debug("PDF adjuntado al input file: %s", pdf_path)
@@ -266,7 +376,7 @@ def subir_pdf_adjunto(
     except NoSuchElementException:
         logger.warning("Botón 'Cargar PDF' no encontrado")
         _cerrar_modal_si_abierto(driver)
-        return False
+        return None
 
     # Esperar confirmación de subida exitosa
     exito = _esperar_confirmacion_subida(driver, wait)
@@ -275,11 +385,11 @@ def subir_pdf_adjunto(
         logger.warning("No se detectó confirmación de subida para %s", cedula)
         _diagnostic(driver, "subida_fail")
         _cerrar_modal_si_abierto(driver)
-        return False
+        return None
 
     logger.info("PDF subido exitosamente para cédula %s", cedula)
     _cerrar_modal_si_abierto(driver)
-    return True
+    return "ok"
 
 
 def _esperar_confirmacion_subida(
@@ -400,39 +510,86 @@ def procesar_carga_pdfs(
     driver: WebDriver,
     wait: WebDriverWait,
     carpeta_pdfs: str | Path,
-    fecha_objetivo: date,
+    fecha_objetivo: date | None = None,
     deadline: float | None = None,
+    cedulas: list[str] | None = None,
+    items: list[dict[str, Any]] | None = None,
 ) -> dict:
     """
-    Recorre todos los PDFs en carpeta_pdfs (nombrados como {cedula}.pdf) y
-    para cada uno: abre perfil, va a espirometría, sube el PDF.
+    Sube los PDFs de los pacientes a Sunu.
+
+    Dos modos de uso:
+
+    **Modo legacy** (items=None):
+      - Si cedulas se proporciona, filtra la carpeta por esos stems.
+      - Si no, procesa todos los PDFs de la carpeta.
+      - Usa fecha_objetivo para todas las filas (fallback: date.today()).
+
+    **Modo items** (items es una lista de dicts):
+      - Cada item tiene {"cedula": str, "fecha": date|None}.
+      - Construye el nombre del PDF como {cedula}_{fecha}.pdf (o solo {cedula}.pdf si fecha es None).
+      - Usa la fecha de cada item para buscar la fila en la tabla.
+      - Si un item tiene fecha=None, usa fecha_objetivo como fallback.
 
     Args:
-        carpeta_pdfs: directorio donde están los PDFs generados por Módulo 2.
-        fecha_objetivo: fecha de atención a buscar en la tabla de cada paciente.
+        carpeta_pdfs: directorio donde están los PDFs.
+        fecha_objetivo: fecha de atención (modo legacy, o fallback para items sin fecha).
+        cedulas: lista de cédulas a procesar (solo modo legacy).
+        items: lista de {"cedula": ..., "fecha": ...}.
 
     Returns:
-        dict con:
-          - exitosos: list[str] — cédulas cargadas correctamente
-          - pendientes: list[dict] — {cedula, motivo} para los que fallaron
+        dict con exitosos, ya_cargados y pendientes.
     """
     carpeta = Path(carpeta_pdfs)
     if not carpeta.is_dir():
         logger.error("La carpeta de PDFs no existe: %s", carpeta)
         return {"exitosos": [], "pendientes": []}
 
-    pdfs = sorted(carpeta.glob("*.pdf"))
-    if not pdfs:
+    # ── Normalizar entrada a pdf_info: list of (pdf_path, cedula, fecha) ──
+    pdf_info: list[tuple[Path, str, date]] = []
+
+    if items is not None:
+        for item in items:
+            c = item["cedula"]
+            f = item.get("fecha") or fecha_objetivo
+            if f is None:
+                logger.warning("Ítem sin fecha para cédula %s — omitiendo", c)
+                continue
+            pdf_name = _build_pdf_filename(c, f)
+            pdf_path = carpeta / pdf_name
+            if pdf_path.is_file():
+                pdf_info.append((pdf_path, c, f))
+            else:
+                # Fallback: intentar solo con cédula (compatibilidad con PDFs viejos)
+                pdf_old = carpeta / f"{c}.pdf"
+                if pdf_old.is_file():
+                    logger.info("Usando PDF legacy para %s: %s", c, pdf_old.name)
+                    pdf_info.append((pdf_old, c, f))
+                else:
+                    logger.warning("PDF no encontrado para cédula %s: %s", c, pdf_name)
+    elif cedulas is not None:
+        _fecha = fecha_objetivo or date.today()
+        pdfs = sorted(p for p in carpeta.glob("*.pdf") if p.stem in cedulas)
+        if len(pdfs) < len(cedulas):
+            faltantes = set(cedulas) - {p.stem for p in pdfs}
+            for c in faltantes:
+                logger.warning("PDF no encontrado para cédula %s", c)
+        pdf_info = [(p, p.stem, _fecha) for p in pdfs]
+    else:
+        _fecha = fecha_objetivo or date.today()
+        pdfs = sorted(carpeta.glob("*.pdf"))
+        pdf_info = [(p, p.stem, _fecha) for p in pdfs]
+
+    if not pdf_info:
         logger.warning("No hay PDFs pendientes en %s", carpeta)
         return {"exitosos": [], "pendientes": []}
 
-    logger.info("=== FASE 3: Carga de %d PDFs a Sunu ===", len(pdfs))
+    logger.info("=== FASE 3: Carga de %d PDFs a Sunu ===", len(pdf_info))
     exitosos: list[str] = []
+    ya_cargados: list[str] = []
     pendientes: list[dict] = []
 
-    for idx, pdf_path in enumerate(pdfs, 1):
-        cedula = pdf_path.stem  # filename sin extensión
-
+    for idx, (pdf_path, cedula, fecha_item) in enumerate(pdf_info, 1):
         if deadline and time.monotonic() > deadline:
             logger.warning("Tiempo máximo de ejecución alcanzado. Abortando Módulo 3.")
             break
@@ -444,7 +601,7 @@ def procesar_carga_pdfs(
         if idx % 5 == 0:
             _heartbeat(driver, logger, f"lote_{idx}")
 
-        logger.info("[%d/%d] Carga para cédula %s…", idx, len(pdfs), cedula)
+        logger.info("[%d/%d] Carga para cédula %s…", idx, len(pdf_info), cedula)
 
         try:
             # ── 5a. Abrir perfil ──
@@ -455,6 +612,7 @@ def procesar_carga_pdfs(
                 pendientes.append({
                     "cedula": cedula,
                     "motivo": MotivoPendiente.PACIENTE_NO_ENCONTRADO,
+                    "fecha": fecha_item.isoformat() if fecha_item else None,
                 })
                 continue
 
@@ -462,16 +620,17 @@ def procesar_carga_pdfs(
             _click_pestania_espirometria(driver, wait)
 
             # ── 5c. Buscar fila por fecha ──
-            fila, aria_id = buscar_fila_espirometria(driver, wait, fecha_objetivo)
+            fila, aria_id = buscar_fila_espirometria(driver, wait, fecha_item)
             if fila is None:
                 logger.warning(
                     "Fecha %s no encontrada para %s",
-                    fecha_objetivo.strftime("%d/%m/%Y"),
+                    fecha_item.strftime("%d/%m/%Y"),
                     cedula,
                 )
                 pendientes.append({
                     "cedula": cedula,
                     "motivo": MotivoPendiente.FECHA_NO_ENCONTRADA,
+                    "fecha": fecha_item.isoformat() if fecha_item else None,
                 })
                 continue
 
@@ -479,13 +638,16 @@ def procesar_carga_pdfs(
 
             # ── 5d. Subir PDF ──
             pdf_ruta = str(pdf_path.resolve())
-            ok = subir_pdf_adjunto(driver, wait, cedula, pdf_ruta)
-            if ok:
+            res_upload = subir_pdf_adjunto(driver, wait, cedula, pdf_ruta)
+            if res_upload == "ok":
                 exitosos.append(cedula)
+            elif res_upload == "ya_cargado":
+                ya_cargados.append(cedula)
             else:
                 pendientes.append({
                     "cedula": cedula,
                     "motivo": MotivoPendiente.ERROR_SUBIDA_PDF,
+                    "fecha": fecha_item.isoformat() if fecha_item else None,
                 })
 
         except TimeoutException as e:
@@ -493,6 +655,7 @@ def procesar_carga_pdfs(
             pendientes.append({
                 "cedula": cedula,
                 "motivo": MotivoPendiente.TIMEOUT,
+                "fecha": fecha_item.isoformat() if fecha_item else None,
             })
             _cerrar_modal_si_abierto(driver)
             _diagnostic(driver, f"timeout_{cedula}")
@@ -502,6 +665,7 @@ def procesar_carga_pdfs(
             pendientes.append({
                 "cedula": cedula,
                 "motivo": MotivoPendiente.ERROR_INESPERADO,
+                "fecha": fecha_item.isoformat() if fecha_item else None,
             })
             _cerrar_modal_si_abierto(driver)
             _diagnostic(driver, f"error_{cedula}")
@@ -523,24 +687,43 @@ def procesar_carga_pdfs(
         time.sleep(3)
         for p in retryables:
             cedula = p["cedula"]
-            pdf_retry = carpeta / f"{cedula}.pdf"
+
+            fecha_retry = None
+            if "fecha" in p and p["fecha"]:
+                try:
+                    fecha_retry = date.fromisoformat(p["fecha"])
+                except (ValueError, TypeError):
+                    pass
+            if fecha_retry is None:
+                fecha_retry = fecha_objetivo or date.today()
+
+            pdf_retry = carpeta / _build_pdf_filename(cedula, fecha_retry)
             if not pdf_retry.is_file():
-                logger.warning("PDF no encontrado para reintento: %s", pdf_retry)
-                continue
+                pdf_retry_old = carpeta / f"{cedula}.pdf"
+                if pdf_retry_old.is_file():
+                    pdf_retry = pdf_retry_old
+                    logger.info("Usando PDF legacy para reintento: %s", pdf_retry.name)
+                else:
+                    logger.warning("PDF no encontrado para reintento: %s", pdf_retry)
+                    continue
 
             logger.info("[reintento] Carga para cédula %s…", cedula)
             try:
                 abrir_paciente(driver, wait, cedula)
                 _click_pestania_espirometria(driver, wait)
-                fila, aria_id = buscar_fila_espirometria(driver, wait, fecha_objetivo)
+                fila, aria_id = buscar_fila_espirometria(driver, wait, fecha_retry)
                 if fila is None:
                     logger.warning("[reintento] Fecha no encontrada para %s", cedula)
                     continue
-                ok = subir_pdf_adjunto(driver, wait, cedula, str(pdf_retry.resolve()))
-                if ok:
+                ok_retry = subir_pdf_adjunto(driver, wait, cedula, str(pdf_retry.resolve()))
+                if ok_retry == "ok":
                     pendientes.remove(p)
                     exitosos.append(cedula)
                     logger.info("[reintento] Exitoso para %s", cedula)
+                elif ok_retry == "ya_cargado":
+                    pendientes.remove(p)
+                    ya_cargados.append(cedula)
+                    logger.info("[reintento] Ya cargado para %s", cedula)
             except TimeoutException as e:
                 logger.warning("[reintento] Timeout en %s: %s", cedula, e)
                 _cerrar_modal_si_abierto(driver)
@@ -551,8 +734,9 @@ def procesar_carga_pdfs(
 
     # ── Log final ──
     logger.info(
-        "FASE 3 completada: %d exitosos, %d pendientes",
+        "FASE 3 completada: %d exitosos, %d ya cargados, %d pendientes",
         len(exitosos),
+        len(ya_cargados),
         len(pendientes),
     )
     for p in pendientes:
@@ -563,5 +747,6 @@ def procesar_carga_pdfs(
 
     return {
         "exitosos": exitosos,
+        "ya_cargados": ya_cargados,
         "pendientes": pendientes,
     }

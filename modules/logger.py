@@ -31,6 +31,11 @@ def setup_logger():
     fh.setLevel(logging.DEBUG)
     fh.setFormatter(formatter)
 
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
     ch = logging.StreamHandler(sys.stdout)
     ch.setLevel(logging.INFO)
     ch.setFormatter(formatter)
