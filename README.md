@@ -24,6 +24,15 @@ pip install -r requirements.txt
 copy .env.example .env   # editar con credenciales reales
 ```
 
+## Despliegue en una sede / equipo nuevo
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\verificar_equipo.ps1   # chequeo (solo lectura)
+powershell -ExecutionPolicy Bypass -File deploy\instalar_tarea.ps1     # como Administrador
+```
+
+`instalar_tarea.ps1` registra la tarea `Bot Espirometrias`: todos los días a las **21:00**, logon interactivo del usuario actual, `python main.py` desde la raíz del repo. A esa hora la sesión debe estar **iniciada y desbloqueada** y el equipo despierto (el bot controla mouse y teclado). Procedimiento completo en [CLAUDE.md](CLAUDE.md).
+
 ## Configuración (`.env`)
 
 | Variable | Descripción |
